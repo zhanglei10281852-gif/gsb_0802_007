@@ -24,7 +24,9 @@ requires the `signature` and `builder` checks to pass and no check to fail.
 `GET /v1/artifacts/:digest` returns the latest stable record and its bounded
 history. `GET /health` is provided for process-level smoke checks.
 
-The current implementation is deliberately centralized in
-`src/provenance-service.mjs`. It is correct and covered by tests, but the
-request ledger, transition decisions, verification execution, and response
-projection currently share one class.
+`src/provenance-service.mjs` only coordinates the request flow. Mutable state
+lives in dedicated collaborators that can be tested and replaced on their own:
+`src/idempotency-store.mjs` (request ledger and replays),
+`src/coalesced-executions.mjs` (merging in-flight verifications per digest),
+and `src/artifact-records.mjs` (record ownership, state transitions, and
+recovery after verification failures).

@@ -1,107 +1,66 @@
-import { ApiError } from './errors.mjs'
 import { evaluateSubmission, fingerprint, normalizeSubmission } from './policy.mjs'
+import { ArtifactRecordStore } from './artifact-records.mjs'
+import { IdempotencyStore } from './idempotency-store.mjs'
+import { CoalescedExecutions } from './coalesced-executions.mjs'
 
 const clone = (value) => structuredClone(value)
 
+/**
+ * Coordinates submission handling without owning any mutable state itself:
+ * the idempotency store answers replays, coalesced executions merge in-flight
+ * verifications, and the record store owns state transitions and recovery.
+ * The verification strategy (`evaluate`) can be replaced independently.
+ */
 export class ProvenanceService {
-  constructor ({ clock = () => new Date(), evaluate = evaluateSubmission } = {}) {
-    this.clock = clock
+  constructor ({
+    clock = () => new Date(),
+    evaluate = evaluateSubmission,
+    records,
+    idempotency,
+    executions
+  } = {}) {
     this.evaluate = evaluate
-    this.records = new Map()
-    this.idempotency = new Map()
-    this.inFlight = new Map()
-    this.sequence = 0
+    this.records = records ?? new ArtifactRecordStore({ clock })
+    this.idempotency = idempotency ?? new IdempotencyStore()
+    this.executions = executions ?? new CoalescedExecutions()
   }
 
   async submit (body, idempotencyKey) {
-    if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length < 8) {
-      throw new ApiError(400, 'invalid_idempotency_key', 'x-idempotency-key must contain at least 8 characters')
-    }
-    const key = idempotencyKey.trim()
+    const key = this.idempotency.requireKey(idempotencyKey)
     const submission = normalizeSubmission(body)
     const requestFingerprint = fingerprint(submission)
-    const previous = this.idempotency.get(key)
-    if (previous) {
-      if (previous.fingerprint !== requestFingerprint) {
-        throw new ApiError(409, 'idempotency_conflict', 'idempotency key was used for different content')
-      }
-      return { ...clone(previous.response), replayed: true }
+
+    const replay = this.idempotency.replay(key, requestFingerprint)
+    if (replay) {
+      return { ...replay, replayed: true }
     }
 
-    const digest = submission.artifact.digest
-    let execution = this.inFlight.get(digest)
-    if (!execution) {
-      execution = this.#verifyAndRecord(submission)
-      this.inFlight.set(digest, execution)
-      execution.finally(() => this.inFlight.delete(digest)).catch(() => {})
-    }
-
-    const response = await execution
-    this.idempotency.set(key, { fingerprint: requestFingerprint, response })
+    const response = await this.executions.run(
+      submission.artifact.digest,
+      () => this.#verify(submission)
+    )
+    this.idempotency.remember(key, requestFingerprint, response)
     return { ...clone(response), replayed: false }
   }
 
   getArtifact (digest) {
-    const record = this.records.get(digest)
-    if (!record) {
-      throw new ApiError(404, 'artifact_not_found', 'No provenance record exists for this digest')
-    }
-    return clone({
-      artifact: record.artifact,
-      state: record.state,
-      reasons: record.reasons,
-      version: record.version,
-      updatedAt: record.updatedAt,
-      history: record.history
-    })
+    return this.records.requireRecord(digest)
   }
 
-  async #verifyAndRecord (submission) {
-    const digest = submission.artifact.digest
-    const prior = this.records.get(digest)
-    const version = (prior?.version ?? 0) + 1
-    const receivedAt = this.clock().toISOString()
-    const pending = {
-      artifact: clone(submission.artifact),
-      state: 'verifying',
-      reasons: [],
-      version,
-      updatedAt: receivedAt,
-      history: [...(prior?.history ?? []), {
-        sequence: ++this.sequence,
-        state: 'verifying',
-        at: receivedAt,
-        source: submission.source
-      }].slice(-12)
-    }
-    this.records.set(digest, pending)
-
+  async #verify (submission) {
+    const transition = this.records.beginVerification(submission)
     try {
       const outcome = await this.evaluate(submission)
-      const updatedAt = this.clock().toISOString()
-      const resolved = {
-        ...pending,
-        state: outcome.state,
-        reasons: [...outcome.reasons],
-        updatedAt,
-        history: [...pending.history, {
-          sequence: ++this.sequence,
-          state: outcome.state,
-          at: updatedAt,
-          source: submission.source
-        }].slice(-12)
-      }
-      this.records.set(digest, resolved)
+      const record = this.records.resolveVerification(transition, outcome)
       return {
-        artifact: clone(resolved.artifact),
-        state: resolved.state,
-        reasons: [...resolved.reasons],
-        version: resolved.version,
-        updatedAt: resolved.updatedAt
+        artifact: clone(record.artifact),
+        state: record.state,
+        reasons: [...record.reasons],
+        version: record.version,
+        updatedAt: record.updatedAt
       }
     } catch (error) {
-      this.records.set(digest, prior ?? null)
-      if (prior === undefined) this.records.delete(digest)
+      this.records.restoreStableRecord(transition)
       throw error
     }
   }
